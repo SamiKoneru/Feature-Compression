@@ -40,6 +40,7 @@ Run:
     python experiment_pretrained.py --lowrank_dim 24 --seq_len 512 --memory_len 384
 """
 import argparse
+import os
 
 import torch
 import torch.nn.functional as F
@@ -136,8 +137,9 @@ def make_oracle_attn(model, M, n_rich):
 
 def main():
     parser = argparse.ArgumentParser()
+    default_text = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_text.txt")
     parser.add_argument("--model", default="gpt2")
-    parser.add_argument("--text", default="/Users/skon/Desktop/Projects/gpt2/input.txt")
+    parser.add_argument("--text", default=default_text)
     parser.add_argument("--seq_len", type=int, default=384)
     parser.add_argument("--memory_len", type=int, default=256)
     parser.add_argument("--lowrank_dim", type=int, default=16)

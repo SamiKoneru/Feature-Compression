@@ -1,21 +1,19 @@
 """
-GPT model for the memory-revival experiment.
+GPT model for the memory-revival experiments.
 
-Forked from /Users/skon/Desktop/Projects/gpt2/model.py with three changes:
+A small nanoGPT-style GPT-2 with two added knobs on GPTConfig:
 
-1. Defaults are sized for the synthetic associative-recall task, not for
-   real text. n_layer=4, n_head=4, n_embd=128, block_size=256, vocab_size=100.
-   Training runs finish in seconds on CPU and minutes for full sweeps.
+- `use_rope`: rotary position embeddings instead of learned absolute. Off
+  when loading pretrained GPT-2 (which uses absolute PE); see pretrained.py.
 
-2. GPTConfig has a `use_memory_attention` flag. When False (default), the
-   model is mathematically identical to the original GPT-2 you started with.
-   When True, the attention layers are MemoryAugmentedAttention, which is
-   the experimental hook.
+- `use_memory_attention`: when False the model is a standard GPT; when True
+  the attention layers are MemoryAugmentedAttention, which supports per-token
+  low-rank KV compression (the experimental hook). With no fidelity mask set
+  it is mathematically identical to standard attention, so a pretrained model
+  loaded with it on reproduces GPT-2's outputs.
 
-3. configure_optimizer kept verbatim from the original.
-
-Everything else (initialization, weight tying, forward signature) is the
-same as the gpt2 repo so you can compare and port back if anything works.
+The dataclass defaults are small (for quick local runs); pretrained.py
+overrides them with the real GPT-2 config when loading weights.
 """
 import math
 import inspect
