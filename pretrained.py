@@ -34,6 +34,9 @@ def load_gpt2(
     use_memory_attention: bool = True,
     compression_scheme: str = "lowrank",
     lowrank_dim: int = 16,
+    val_lowrank_dim: int = 0,
+    key_qaware: bool = False,
+    n_bits: int = 4,
     device: str = "cpu",
 ):
     """Returns (model, n_copied). model is a GPT with pretrained weights."""
@@ -46,6 +49,9 @@ def load_gpt2(
         use_memory_attention=use_memory_attention,
         compression_scheme=compression_scheme,
         lowrank_dim=lowrank_dim,
+        val_lowrank_dim=val_lowrank_dim,
+        key_qaware=key_qaware,
+        n_bits=n_bits,
         **_CONFIGS[name],
     )
     model = GPT(cfg)

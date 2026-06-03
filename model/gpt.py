@@ -38,7 +38,10 @@ class GPTConfig:
     use_memory_attention: bool = False
     compression_scheme: str = "none"      # "none" | "fsq" | "lowrank"
     n_compress_levels: int = 8             # for FSQ quantization
-    lowrank_dim: int = 8                   # rank r for "lowrank" scheme (< head_dim)
+    n_bits: int = 4                        # for "quant" scheme (int-n_bits K/V)
+    lowrank_dim: int = 8                   # KEY rank r for "lowrank" scheme (< head_dim)
+    val_lowrank_dim: int = 0               # VALUE rank; 0 => same as lowrank_dim (symmetric)
+    key_qaware: bool = False               # query-aware key basis (preserve score, not key MSE)
 
 
 class CausalSelfAttention(nn.Module):

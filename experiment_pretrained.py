@@ -109,30 +109,42 @@ def make_random(M, n_rich):
     return fn
 
 
+def _attn_scored_mask(model, x, M, n_rich, query_slice):
+    """Shared helper: rich pre-pass, score each memory key [0,M) by the
+    attention it receives from queries in `query_slice`, keep the top n_rich
+    rich. query_slice selects which queries' attention defines 'used'."""
+    B, T = x.shape
+    for attn in model.memory_layers():
+        attn.store_attn_weights = True
+    set_fidelity_on_all_layers(model, torch.zeros(B, T, dtype=torch.bool, device=x.device))
+    with torch.no_grad():
+        model(x)
+    totals = torch.zeros(B, M, device=x.device)
+    for attn in model.memory_layers():
+        w = attn.last_attn_weights                      # (B, H, T, T)
+        totals += w[:, :, query_slice, :M].sum(dim=1).sum(dim=1)
+        attn.store_attn_weights = False
+        attn.last_attn_weights = None                   # free memory
+    m = torch.zeros(B, T, dtype=torch.bool, device=x.device)
+    m[:, :M] = True
+    top = totals.topk(min(n_rich, M), dim=1).indices
+    for b in range(B):
+        m[b, top[b]] = False
+    return m
+
+
 def make_oracle_attn(model, M, n_rich):
-    def fn(x):
-        B, T = x.shape
-        # Rich pre-pass with attention-weight capture enabled.
-        for attn in model.memory_layers():
-            attn.store_attn_weights = True
-        set_fidelity_on_all_layers(model, torch.zeros(B, T, dtype=torch.bool, device=x.device))
-        with torch.no_grad():
-            model(x)
-        # Attention each memory key [0,M) receives from continuation queries [M,T),
-        # summed over heads and layers.
-        totals = torch.zeros(B, M, device=x.device)
-        for attn in model.memory_layers():
-            w = attn.last_attn_weights            # (B, H, T, T)
-            totals += w[:, :, M:, :M].sum(dim=1).sum(dim=1)
-            attn.store_attn_weights = False
-            attn.last_attn_weights = None         # free memory
-        m = torch.zeros(B, T, dtype=torch.bool, device=x.device)
-        m[:, :M] = True
-        top = totals.topk(min(n_rich, M), dim=1).indices
-        for b in range(B):
-            m[b, top[b]] = False
-        return m
-    return fn
+    """Score memory tokens by attention from the CONTINUATION queries [M,T) —
+    uses the future, so it's an upper bound, not deployable."""
+    return lambda x: _attn_scored_mask(model, x, M, n_rich, slice(M, x.shape[1]))
+
+
+def make_causal_attn(model, M, n_rich):
+    """Score memory tokens by attention from EARLIER memory queries [0,M) —
+    causally available without seeing the continuation. Tests whether the
+    attention a memory has already received predicts whether the future will
+    need it. If this approaches the oracle, an online policy is viable."""
+    return lambda x: _attn_scored_mask(model, x, M, n_rich, slice(0, M))
 
 
 def main():
@@ -189,20 +201,25 @@ def main():
     print(f"  all-rich       : {l_rich:6.3f}    {f_rich:.2f}x")
     print(f"  all-compressed : {l_cmp:6.3f}    {f_cmp:.2f}x")
     print()
-    print(f"  {'Budget':>7}  {'n_rich':>7}  {'Random (loss/FLOPs)':>22}  {'Oracle (loss/FLOPs)':>22}")
-    print(f"  {'-'*7}  {'-'*7}  {'-'*22}  {'-'*22}")
+    # All policies keep the same n_rich at a given budget, so FLOPs are
+    # identical across policies — report once per budget, losses per policy.
+    print(f"  {'Budget':>7}  {'n_rich':>7}  {'FLOPs':>6}  "
+          f"{'Random':>8}  {'Causal':>8}  {'Oracle':>8}")
+    print(f"  {'-'*7}  {'-'*7}  {'-'*6}  {'-'*8}  {'-'*8}  {'-'*8}")
     for budget in args.budgets:
         n_rich = int(round(budget * M))
         if n_rich <= 0 or n_rich >= M:
             continue
         lr, fr = run_policy(model, eval_batches, M, make_random(M, n_rich), nh, hd, r)
-        lo, fo = run_policy(model, eval_batches, M, make_oracle_attn(model, M, n_rich), nh, hd, r)
-        print(f"  {int(budget*100):>6}%  {n_rich:>7d}  "
-              f"{lr:>9.3f} / {fr:>4.2f}x       {lo:>9.3f} / {fo:>4.2f}x")
+        lc, _ = run_policy(model, eval_batches, M, make_causal_attn(model, M, n_rich), nh, hd, r)
+        lo, _ = run_policy(model, eval_batches, M, make_oracle_attn(model, M, n_rich), nh, hd, r)
+        print(f"  {int(budget*100):>6}%  {n_rich:>7d}  {fr:>5.2f}x  "
+              f"{lr:>8.3f}  {lc:>8.3f}  {lo:>8.3f}")
 
     print()
-    print("Lower loss at matched FLOPs = better. Oracle < Random at each budget")
-    print("=> attention-targeted compression preserves LM quality better than random.")
+    print("Lower loss = better (matched FLOPs per row). Oracle uses future")
+    print("attention (upper bound); Causal uses only past attention (deployable).")
+    print("Causal approaching Oracle => the access signal works without the future.")
 
 
 if __name__ == "__main__":

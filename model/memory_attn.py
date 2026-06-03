@@ -58,7 +58,15 @@ class MemoryAugmentedAttention(nn.Module):
         self.head_dim = config.n_embd // config.n_head
         self.compression_scheme = config.compression_scheme
         self.n_compress_levels = config.n_compress_levels
+        self.n_bits = getattr(config, "n_bits", 4)   # for "quant" scheme (int-n_bits)
         self.lowrank_dim = min(getattr(config, "lowrank_dim", 8), self.head_dim)
+        # Asymmetric compression: keys decide WHERE attention goes (the re-access
+        # trigger), values decide WHAT is read (the content). Keeping KEYS at
+        # higher rank preserves the re-access trigger while compressing VALUES
+        # aggressively saves memory and widens the rich-vs-compressed gap that
+        # revival restores. val_lowrank_dim=0 -> symmetric (= lowrank_dim).
+        _vr = getattr(config, "val_lowrank_dim", 0) or self.lowrank_dim
+        self.val_lowrank_dim = min(_vr, self.head_dim)
 
         self.use_rope = config.use_rope
         if self.use_rope:
@@ -67,17 +75,23 @@ class MemoryAugmentedAttention(nn.Module):
             self.register_buffer("rope_sin", sin, persistent=False)
 
         # --- low-rank projection buffers (per head) ---
-        # key/val_proj: (H, head_dim, r) orthonormal columns.
+        # key_proj: (H, head_dim, key_r) ; val_proj: (H, head_dim, val_r).
         # Initialized random-orthonormal so the layer is functional pre-calibration.
-        r = self.lowrank_dim
-        self.register_buffer("key_proj", self._random_orthonormal(self.n_head, self.head_dim, r))
-        self.register_buffer("val_proj", self._random_orthonormal(self.n_head, self.head_dim, r))
+        self.register_buffer("key_proj", self._random_orthonormal(self.n_head, self.head_dim, self.lowrank_dim))
+        self.register_buffer("val_proj", self._random_orthonormal(self.n_head, self.head_dim, self.val_lowrank_dim))
         self.register_buffer("key_mean", torch.zeros(self.n_head, self.head_dim))
         self.register_buffer("val_mean", torch.zeros(self.n_head, self.head_dim))
         self.register_buffer("lowrank_fitted", torch.zeros(1, dtype=torch.bool))
+        # Query-aware KEY basis: per-head, per-channel query std used to whiten
+        # keys before PCA, so the basis preserves the directions QUERIES probe
+        # (minimizes score error q.k, not key-reconstruction error). All-ones =
+        # plain PCA (off). Set by fit_lowrank when query samples are provided.
+        self.key_qaware = bool(getattr(config, "key_qaware", False))
+        self.register_buffer("key_qweight", torch.ones(self.n_head, self.head_dim))
 
         # --- experiment state (not buffers; per-run scratch) ---
         self.fidelity_mask = None
+        self.evict_mask = None       # (B, T) bool; True = evicted (dropped from attention)
         self.last_attn_weights = None
         self.last_attn_totals = None
         self.access_count = None
@@ -89,6 +103,7 @@ class MemoryAugmentedAttention(nn.Module):
         self.stash_kv = False
         self._stashed_k = None
         self._stashed_v = None
+        self._stashed_q = None       # queries, for the query-aware key basis
 
     @staticmethod
     def _random_orthonormal(n_head, d, r):
@@ -113,6 +128,7 @@ class MemoryAugmentedAttention(nn.Module):
         if self.stash_kv:
             self._stashed_k = k.detach()
             self._stashed_v = v.detach()
+            self._stashed_q = q.detach()        # for the query-aware key basis
 
         # Apply compression on RAW (un-rotated) keys/values, so the PCA
         # projection fit during calibration (also on raw keys) is consistent.
@@ -121,6 +137,8 @@ class MemoryAugmentedAttention(nn.Module):
                 k = self._apply_fsq(k, self.fidelity_mask)
             elif self.compression_scheme == "lowrank":
                 k, v = self._apply_lowrank(k, v, self.fidelity_mask)
+            elif self.compression_scheme == "quant":
+                k, v = self._apply_quant(k, v, self.fidelity_mask)
             else:
                 raise NotImplementedError(self.compression_scheme)
 
@@ -133,6 +151,14 @@ class MemoryAugmentedAttention(nn.Module):
         scores = (q @ k.transpose(-2, -1)) / math.sqrt(hd)
         causal = torch.triu(torch.ones(T, T, device=x.device, dtype=torch.bool), diagonal=1)
         scores = scores.masked_fill(causal, float("-inf"))
+        # Eviction: drop evicted keys from every query's attention. Restore the
+        # diagonal afterward so an evicted token can still attend to itself (no
+        # all -inf rows -> no softmax NaN).
+        if self.evict_mask is not None:
+            diag = scores.diagonal(dim1=-2, dim2=-1).clone()  # (B, H, T)
+            scores = scores.masked_fill(self.evict_mask[:, None, None, :], float("-inf"))
+            idx = torch.arange(T, device=x.device)
+            scores[:, :, idx, idx] = diag
         attn = F.softmax(scores, dim=-1)
         y = attn @ v
         y = y.transpose(1, 2).contiguous().view(B, T, C)
@@ -155,42 +181,90 @@ class MemoryAugmentedAttention(nn.Module):
         return torch.where(m, k_comp, k)
 
     # ------------------------------------------------------------------
+    # Quantization (keys AND values) — int n_bits, per-token-per-head min-max.
+    # Unlike low-rank, this keeps all head_dim dimensions (just at lower
+    # precision), so keys stay full-dimensional and matchable — the re-access
+    # trigger may survive aggressive *memory* compression where low-rank (which
+    # discards dimensions) breaks it. Saves memory/bandwidth, NOT attention FLOP
+    # count (the dot product is still head_dim-wide).
+    # ------------------------------------------------------------------
+    def _quantize(self, x, bits):
+        levels = (2 ** bits) - 1
+        xmin = x.amin(dim=-1, keepdim=True)
+        xmax = x.amax(dim=-1, keepdim=True)
+        scale = (xmax - xmin).clamp_min(1e-6) / levels
+        q = torch.round((x - xmin) / scale)
+        return q * scale + xmin
+
+    def _apply_quant(self, k, v, mask):
+        k_q = self._quantize(k, self.n_bits)
+        v_q = self._quantize(v, self.n_bits)
+        m = mask.bool()[:, None, :, None]
+        return torch.where(m, k_q, k), torch.where(m, v_q, v)
+
+    # ------------------------------------------------------------------
     # Low-rank (keys AND values) — the compute-relevant scheme.
     # ------------------------------------------------------------------
     def _apply_lowrank(self, k, v, mask):
-        k_recon = self._reconstruct(k, self.key_proj, self.key_mean)
+        # Keys may use the query-aware whitening (key_qweight); values use plain
+        # PCA (values are read-out content, best preserved by reconstruction MSE).
+        k_recon = self._reconstruct(k, self.key_proj, self.key_mean, weight=self.key_qweight)
         v_recon = self._reconstruct(v, self.val_proj, self.val_mean)
         m = mask.bool()[:, None, :, None]  # (B, 1, T, 1)
         k_eff = torch.where(m, k_recon, k)
         v_eff = torch.where(m, v_recon, v)
         return k_eff, v_eff
 
-    def _reconstruct(self, x, proj, mean):
+    def _reconstruct(self, x, proj, mean, weight=None):
         """Rank-r reconstruction of x in head_dim space.
         x: (B, H, T, hd); proj: (H, hd, r); mean: (H, hd).
-        Returns (B, H, T, hd). Dot products against this are equivalent to
-        r-dim dot products (that's what makes it cheap with a real kernel)."""
+        If `weight` (H, hd) is given, x is whitened per-channel before projecting
+        and un-whitened after — this is the query-aware key basis (project in the
+        query-weighted space). weight all-ones reduces to plain PCA.
+        Dot products against the result remain equivalent to r-dim dot products
+        (query and key just carry different per-channel scalings), so cheap
+        attention is preserved."""
         xc = x - mean[None, :, None, :]
-        low = torch.einsum("bhtd,hdr->bhtr", xc, proj)   # project to rank r
-        rec = torch.einsum("bhtr,hdr->bhtd", low, proj)  # lift back to hd
+        if weight is not None:
+            w = weight[None, :, None, :]                 # (1, H, 1, hd)
+            xw = xc * w                                  # whiten
+            low = torch.einsum("bhtd,hdr->bhtr", xw, proj)
+            rec = torch.einsum("bhtr,hdr->bhtd", low, proj)
+            rec = rec / w                                # un-whiten
+        else:
+            low = torch.einsum("bhtd,hdr->bhtr", xc, proj)   # project to rank r
+            rec = torch.einsum("bhtr,hdr->bhtd", low, proj)  # lift back to hd
         return rec + mean[None, :, None, :]
 
-    def fit_lowrank(self, k_samples, v_samples):
+    def fit_lowrank(self, k_samples, v_samples, q_samples=None):
         """Fit per-head PCA projections from collected key/value samples.
-        k_samples, v_samples: (N, H, hd) tensors (N pooled token observations)."""
-        r = self.lowrank_dim
+        k_samples, v_samples, q_samples: (N, H, hd) tensors.
+
+        If key_qaware and q_samples are given, the KEY basis is fit in the
+        query-whitened space: whiten keys per-channel by the query std (so the
+        retained directions are the ones queries probe = minimize score error),
+        then PCA. Values always use plain reconstruction-MSE PCA."""
         for h in range(self.n_head):
-            for samples, proj_buf, mean_buf in (
-                (k_samples, self.key_proj, self.key_mean),
-                (v_samples, self.val_proj, self.val_mean),
-            ):
-                xh = samples[:, h, :].float()         # (N, hd)
-                mean = xh.mean(dim=0)
-                xc = xh - mean
-                # top-r right singular vectors = principal directions
-                _, _, Vt = torch.linalg.svd(xc, full_matrices=False)
-                proj_buf[h] = Vt[:r].T.to(proj_buf.dtype)  # (hd, r)
-                mean_buf[h] = mean.to(mean_buf.dtype)
+            # --- keys ---
+            r = self.key_proj.shape[-1]
+            kh = k_samples[:, h, :].float()
+            kmean = kh.mean(dim=0)
+            kc = kh - kmean
+            if self.key_qaware and q_samples is not None:
+                qh = q_samples[:, h, :].float()
+                qstd = qh.std(dim=0).clamp_min(1e-3)       # per-channel query std
+                self.key_qweight[h] = qstd.to(self.key_qweight.dtype)
+                kc = kc * qstd                              # whiten into query space
+            _, _, Vt = torch.linalg.svd(kc, full_matrices=False)
+            self.key_proj[h] = Vt[:r].T.to(self.key_proj.dtype)
+            self.key_mean[h] = kmean.to(self.key_mean.dtype)
+            # --- values (plain PCA) ---
+            rv = self.val_proj.shape[-1]
+            vh = v_samples[:, h, :].float()
+            vmean = vh.mean(dim=0)
+            _, _, Vtv = torch.linalg.svd(vh - vmean, full_matrices=False)
+            self.val_proj[h] = Vtv[:rv].T.to(self.val_proj.dtype)
+            self.val_mean[h] = vmean.to(self.val_mean.dtype)
         self.lowrank_fitted[0] = True
 
     # ------------------------------------------------------------------
